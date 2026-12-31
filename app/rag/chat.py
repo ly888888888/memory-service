@@ -10,12 +10,17 @@ from app.rag.rerank import rerank_chunks
 
 CONTEXT_TEMPLATE = """你是企业知识库助手。请只依据下面的资料回答问题。
 如果资料不足以回答，请明确说“资料中没有足够信息”，不要编造。
+回答涉及实体关系时，严格按「知识图谱关系」里的 relation 类型表述：
+「包含/属于/组成/用于/位于」是正向关联，「区别于」只表示对比，不能当作组成或用途。
 
 用户问题：
 {{query}}
 
 资料：
 {{contexts}}
+
+知识图谱关系：
+{{relations}}
 
 当前时间：{{current_time}}
 
@@ -76,7 +81,7 @@ async def search_context(query: str, tenant_id: str, user_id: str, kb_ids: list[
     return await rerank_chunks(query, chunks, rerank_model_id, top_k=top_k)
 
 
-def build_prompt(query: str, chunks: list[dict]) -> str:
+def build_prompt(query: str, chunks: list[dict], relations: list[dict] | None = None) -> str:
     contexts = []
     for index, chunk in enumerate(chunks, 1):
         source = chunk.get("title") or chunk.get("document_id") or chunk.get("id")
@@ -86,6 +91,7 @@ def build_prompt(query: str, chunks: list[dict]) -> str:
     return (CONTEXT_TEMPLATE
             .replace("{{query}}", query or "")
             .replace("{{contexts}}", "\n\n".join(contexts) or "（无资料）")
+            .replace("{{relations}}", graph.format_relations(relations or []) or "（无关系）")
             .replace("{{current_time}}", datetime.now().strftime("%Y-%m-%d %H:%M")))
 
 
@@ -139,11 +145,12 @@ async def rag_chat(tenant_id: str, user_id: str, session_id: str, question: str,
         enable_entity=enable_entity,
     )
     chunks = merge.merge_chunks(chunks)
+    relations = await graph.query_relations(rewritten, tenant_id, user_id, kb_ids) if enable_entity else []
 
     # 问题不完全一致时一律走 LLM；没检索到资料也让模型按模板回答
     messages = [
         {"role": "system", "content": "你是企业知识库助手。"},
-        {"role": "user", "content": build_prompt(rewritten, chunks)},
+        {"role": "user", "content": build_prompt(rewritten, chunks, relations)},
     ]
     model_id, resp = await chat_complete(
         messages, model_id=chat_model_id, temperature=0.2, max_tokens=2048

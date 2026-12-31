@@ -52,8 +52,11 @@ BUILTIN_TOOLS = [
     _tool("web_fetch", "抓取网页正文", {
         "url": {"type": "string"},
     }, ["url"]),
-    _tool("query_knowledge_graph", "按实体查询知识片段", {
+    _tool("query_knowledge_graph",
+          "按实体查询知识图谱关系边和关联片段。relation 可选，取值：包含/属于/组成/用于/位于/区别于/相关；"
+          "问「包含哪些」「由什么组成」用「包含」，问「与XX的区别」用「区别于」，不传则返回全部类型", {
         "query": {"type": "string"},
+        "relation": {"type": "string", "enum": ["包含", "属于", "组成", "用于", "位于", "区别于", "相关"]},
     }, ["query"]),
 ]
 
@@ -140,8 +143,11 @@ class ToolRegistry:
 
         if name == "query_knowledge_graph":
             q = args.get("query", "")
-            hits = await entity_search(q, self.tenant_id, self.user_id, self.kb_ids)
-            relations = await query_relations(q, self.tenant_id, self.user_id, self.kb_ids)
+            relation = args.get("relation") or None
+            hits = await entity_search(q, self.tenant_id, self.user_id, self.kb_ids,
+                                       relation=relation)
+            relations = await query_relations(q, self.tenant_id, self.user_id, self.kb_ids,
+                                              relation=relation)
             return {"chunks": hits, "relations": relations}
 
         if name.startswith("mcp_"):

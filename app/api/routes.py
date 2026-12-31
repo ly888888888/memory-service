@@ -607,6 +607,7 @@ async def search_hybrid(req: SearchRequest, user: CurrentUser = Depends(get_curr
 
 @router.get("/knowledge-graph/relations")
 async def knowledge_graph_relations(query: str = "", kb_id: str | None = None, limit: int = 20,
+                                    relation: str | None = None,
                                     user: CurrentUser = Depends(get_current_user)):
     from app.rag.graph import query_relations
 
@@ -616,7 +617,7 @@ async def knowledge_graph_relations(query: str = "", kb_id: str | None = None, l
             raise HTTPException(status_code=404, detail="knowledge base not found")
     return {
         "relations": await query_relations(
-            query, user.tenant_id, user.user_id, [kb_id] if kb_id else None, limit
+            query, user.tenant_id, user.user_id, [kb_id] if kb_id else None, limit, relation
         )
     }
 

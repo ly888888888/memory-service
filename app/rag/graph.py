@@ -9,11 +9,35 @@ from app.db import get_mysql_pool
 from app.models.chat_client import chat_complete
 
 
+RELATION_ENUM = ("包含", "属于", "组成", "用于", "位于", "区别于", "相关")
+POSITIVE_RELATIONS = {"包含", "属于", "组成", "用于", "位于", "相关"}
+
 GRAPH_SYSTEM = """从文本中抽取命名实体及实体之间的关系，返回严格 JSON：
 {"entities":[{"name":"实体名","type":"person|org|location|product|concept|other"}],
- "relations":[{"from":"实体A","to":"实体B","relation":"关系描述"}]}
+ "relations":[{"from":"实体A","to":"实体B","relation":"关系类型"}]}
 实体只抽取明确出现的名称，关系只抽取文本中明确写出的关系，不要臆测。
+relation 只能从 ["包含","属于","组成","用于","位于","区别于","相关"] 中选一个：
+组成/构成用「包含」，归属用「属于」，功能用途用「用于」，位置用「位于」，
+对比/不是用「区别于」，其余关联用「相关」。
 关系里的 from / to 必须是 entities 里出现过的实体名。最多 10 个实体、10 条关系。"""
+
+
+def _normalize_relation(label: str) -> str:
+    """把 LLM 偶尔写出的同义关系归一到枚举，避免同一语义存成多行。"""
+    label = (label or "").strip()
+    if label in RELATION_ENUM:
+        return label
+    if any(k in label for k in ("区别", "不同", "不是", "对比", "相对")):
+        return "区别于"
+    if any(k in label for k in ("包含", "包括", "含有", "组成", "构成", "涵盖")):
+        return "包含"
+    if any(k in label for k in ("属于", "归属", "一种")):
+        return "属于"
+    if any(k in label for k in ("用于", "用来", "作用")):
+        return "用于"
+    if any(k in label for k in ("位于", "处于", "在")):
+        return "位于"
+    return "相关"
 
 
 def _parse_json(text: str) -> dict:
@@ -118,7 +142,7 @@ async def index_document_entities(tenant_id: str, user_id: str, kb_id: str,
                 for rel in graph["relations"]:
                     src = str(rel.get("from") or "").strip()
                     dst = str(rel.get("to") or "").strip()
-                    label = str(rel.get("relation") or "").strip()
+                    label = _normalize_relation(str(rel.get("relation") or ""))
                     if not src or not dst or not label or src == dst:
                         continue
                     if src not in known or dst not in known:
@@ -127,8 +151,9 @@ async def index_document_entities(tenant_id: str, user_id: str, kb_id: str,
 
 
 async def query_relations(query: str, tenant_id: str, user_id: str,
-                          kb_ids: list[str] | None = None, limit: int = 20) -> list[dict]:
-    """查出问题里命中实体所关联的关系边，供图检索和图谱查询接口使用。"""
+                          kb_ids: list[str] | None = None, limit: int = 20,
+                          relation: str | None = None) -> list[dict]:
+    """查出问题里命中实体所关联的关系边，可按 relation 类型筛选。"""
     sql = "SELECT name FROM entities WHERE tenant_id=%s AND user_id=%s AND LOCATE(name, %s) > 0"
     values = [tenant_id, user_id, query or ""]
     if kb_ids:
@@ -152,6 +177,9 @@ async def query_relations(query: str, tenant_id: str, user_id: str,
             if kb_ids:
                 sql += " AND kb_id IN ({})".format(",".join(["%s"] * len(kb_ids)))
                 rel_values.extend(kb_ids)
+            if relation:
+                sql += " AND relation=%s"
+                rel_values.append(_normalize_relation(relation))
             sql += " ORDER BY weight DESC LIMIT %s"
             rel_values.append(limit)
             await cur.execute(sql, tuple(rel_values))
@@ -167,13 +195,24 @@ async def query_relations(query: str, tenant_id: str, user_id: str,
     ]
 
 
+def format_relations(relations: list[dict]) -> str:
+    """把关系边渲染成带关系类型的结构化文本，供 LLM 直接按类型作答。"""
+    return "\n".join(
+        f"- {r['from']} --{r['relation']}--> {r['to']}（权重 {r['weight']}）"
+        for r in relations
+    )
+
+
 async def entity_search(query: str, tenant_id: str, user_id: str, kb_ids: list[str] | None = None,
-                        limit: int = 20) -> list[dict]:
+                        limit: int = 20, relation: str | None = None) -> list[dict]:
     # 用入库时抽取的实体名在本地匹配，避免每次问答都额外调用一次 LLM
-    relations = await query_relations(query, tenant_id, user_id, kb_ids, limit)
+    relations = await query_relations(query, tenant_id, user_id, kb_ids, limit, relation)
     if relations:
-        # 关系边的另一端也是线索，拼进匹配串让关联实体的分块一起被召回
+        # 只有正向关系（包含/属于/组成/用于/位于/相关）的另一端作为线索扩展召回；
+        # 「区别于」是对比关系，不把另一端拉进搜索词
         for rel in relations:
+            if rel["relation"] not in POSITIVE_RELATIONS:
+                continue
             for name in (rel["from"], rel["to"]):
                 if name not in query:
                     query += " " + name
